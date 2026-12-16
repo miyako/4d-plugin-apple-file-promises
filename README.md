@@ -15,8 +15,12 @@ source-version authority, create-only publication and failure recovery.
 Requirements:
 
 - macOS, 64-bit Cocoa version of 4D (v18 or later)
-- Your app's `Info.plist` must include the **Privacy – AppleEvents Sending Usage Description** key (`NSAppleEventsUsageDescription`), because the plugin uses Apple Events / scripting to ask Mail, Outlook and Photos to export the dropped item
+- Your app's `Info.plist` must include the **Privacy – AppleEvents Sending Usage Description** key (`NSAppleEventsUsageDescription`), because the plugin uses Apple Events / scripting to ask Mail, Outlook and Photos to export the dropped item. The stock `4D.app` IDE does not include this key, so legacy Outlook export (which uses Apple Events) is refused in the IDE; built apps that set the key work.
 - The command works with 4D's own drag-and-drop events (`On Drag Over`, `On Drop`) on form objects — you don't need to change your existing drop handling, the plugin adds to it
+
+## Release numbering
+
+Release `4.2.0` (2023-08-03) is older than `v4.1.2` (2026-09-28) and the `v4.1.x` releases that follow it; `4.2.0` is superseded by `v4.1.2` and later. Use `v4.3.0` or later.
 
 ## Command syntax
 
@@ -125,6 +129,7 @@ Other things worth knowing:
 - **A short delay is normal.** Exported files are detected by watching the destination folder, so there can be a brief (roughly one second) delay between the drop finishing and your callback firing. Don't build UI that assumes it's instantaneous.
 - **Disabling stops everything.** `ACCEPT FILE PROMISES(0)` stops the whole background monitor, not just your form's drop zone — no drops anywhere in the app will be reported until you re-enable it.
 - **The callback runs outside your form's normal event.** Treat it like an asynchronous notification: don't assume the current form/window is the one the user dropped onto — that's exactly what the `context` parameter is for.
+- **Apple Mail drops skip 4D's own drop handling.** On macOS 27.3, invoking 4D's native drop handling for a Mail drag freezes 4D, so the plugin handles Mail drags itself and does not forward them to 4D. The plugin callback still fires, but 4D's `On Drop` event does not fire for drags from Mail. Other drag sources are unaffected.
 
 ## Troubleshooting
 

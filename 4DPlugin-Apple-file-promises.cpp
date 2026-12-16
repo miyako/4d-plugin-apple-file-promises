@@ -9,6 +9,7 @@
  # --------------------------------------------------------------------------------*/
 
 #include "4DPlugin-Apple-file-promises.h"
+#include <os/log.h>
 
 void requestPermission(NSString *bundleIdentifier) {
     
@@ -366,6 +367,18 @@ void sb_tell_mail_to_export(id object) {
 
 #pragma mark -
 
+static NSOperationQueue *afpPromiseQueue() {
+
+    static NSOperationQueue *queue = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = [[NSOperationQueue alloc] init];
+        [queue setName:@"com.miyako.apple-file-promises.receive"];
+        [queue setQualityOfService:NSQualityOfServiceUserInitiated];
+    });
+    return queue;
+}
+
 void requestPromisedFiles(NSPasteboard *pboard) {
 
     NSURL *url = temporaryDirectory();
@@ -386,16 +399,15 @@ void requestPromisedFiles(NSPasteboard *pboard) {
         for (NSFilePromiseReceiver *fileReceiver in filePromises) {
                         
             [fileReceiver receivePromisedFilesAtDestination:/*destinationDir*/url options:@{}
-                                             operationQueue:[NSOperationQueue /*new*/ mainQueue]
+                                             operationQueue:afpPromiseQueue()
                                                      reader:^(NSURL * fileURL, NSError * errorOrNil) {
                 if (errorOrNil) {
                     
-                    NSLog(@"Error: %@", errorOrNil);
-                    NSLog(@"URL: %@", url);
+                    os_log_error(OS_LOG_DEFAULT, "Apple file promises: promised file not received (%{public}@ %ld)", [errorOrNil domain], (long)[errorOrNil code]);
                     return;
                 }
                 
-                NSLog(@"fileURL: %@", fileURL);
+                os_log(OS_LOG_DEFAULT, "Apple file promises: promised file received");
                 
             }];
             
@@ -610,11 +622,20 @@ BOOL __swiz_prepareForDragOperation(id self, SEL _cmd, id sender) {
 
 BOOL __swiz_performDragOperation(id self, SEL _cmd, id sender) {
     
-    BOOL returnValue = ((BOOL(*)(id,SEL, id))__orig_imp_performDragOperation)(self, _cmd, sender);
-    
     NSPasteboard *pboard = [sender draggingPasteboard];
     NSArray *types = [pboard types];
+
+    /* 4D's performDragOperation: resolves promises with a synchronous pasteboard
+       request that Mail never answers on macOS 27.3, freezing 4D. The promised
+       files were already requested in __swiz_prepareForDragOperation. */
+    if ([types containsObject:(NSString *)@"com.apple.mail.PasteboardTypeAutomator"])
+    {
+        os_log(OS_LOG_DEFAULT, "Apple file promises: Mail drag handled by plugin");
+        return YES;
+    }
     
+    BOOL returnValue = ((BOOL(*)(id,SEL, id))__orig_imp_performDragOperation)(self, _cmd, sender);
+
 exit:
     
     return returnValue;
@@ -733,6 +754,89 @@ void __swiz_concludeDragOperation(id self, SEL _cmd, id sender) {
 
 #pragma mark -
 
+/* A promised file produces several FSEvents. On macOS 27.3 a Mail message first
+   raises a rename/remove event before the file exists, then a rename/modify/xattr
+   event about a second later, so the callback used to run twice per message.
+   Deliver each existing file once per 5-second window. */
+#define AFP_DUPLICATE_WINDOW_SECONDS 5.0
+#define AFP_RECHECK_DELAY_SECONDS 1.5
+
+static void pushPathForCallback(NSString *posixPath) {
+
+    NSURL *url = (NSURL *)CFURLCreateWithFileSystemPath(kCFAllocatorDefault, (CFStringRef)posixPath, kCFURLPOSIXPathStyle, false);
+    if(url)
+    {
+        NSString *path = (NSString *)CFURLCopyFileSystemPath((CFURLRef)url, kCFURLHFSPathStyle);
+        C_TEXT t;
+        t.setUTF16String(path);
+        CUTF16String u16;
+        t.copyUTF16String(&u16);
+        
+        if(1)
+        {
+            std::lock_guard<std::mutex> lock(globalMutex);
+            
+            FilePromise::PATHS.push_back(u16);
+        }
+        
+        [path release];
+        [url release];
+        
+        listenerLoopExecute();
+    }
+}
+
+static void queuePathOnce(NSString *posixPath, BOOL recheckIfMissing) {
+
+    if(![[NSFileManager defaultManager] fileExistsAtPath:posixPath])
+    {
+        /* not written yet: look again once in case no later event arrives */
+        if(recheckIfMissing)
+        {
+            NSString *pathCopy = [posixPath copy];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(AFP_RECHECK_DELAY_SECONDS * NSEC_PER_SEC)),
+                           dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                queuePathOnce(pathCopy, NO);
+                [pathCopy release];
+            });
+        }
+        return;
+    }
+
+    static NSMutableDictionary *recentPaths = nil;
+    BOOL duplicate = NO;
+
+    @synchronized([AppleFilePromiseListener class])
+    {
+        if(!recentPaths) recentPaths = [[NSMutableDictionary alloc] init];
+
+        NSDate *now = [NSDate date];
+        for(NSString *key in [recentPaths allKeys])
+        {
+            if([now timeIntervalSinceDate:[recentPaths objectForKey:key]] >= AFP_DUPLICATE_WINDOW_SECONDS)
+            {
+                [recentPaths removeObjectForKey:key];
+            }
+        }
+
+        if([recentPaths objectForKey:posixPath])
+        {
+            duplicate = YES;
+        }else
+        {
+            [recentPaths setObject:now forKey:posixPath];
+        }
+    }
+
+    if(duplicate)
+    {
+        os_log_debug(OS_LOG_DEFAULT, "Apple file promises: repeated file event ignored");
+        return;
+    }
+
+    pushPathForCallback(posixPath);
+}
+
 void gotEvent(FSEventStreamRef stream,
                             void *callbackInfo,
                             size_t numEvents,
@@ -755,27 +859,7 @@ void gotEvent(FSEventStreamRef stream,
                      || (flags & kFSEventStreamEventFlagItemModified))
                  )||(flags == 0x0041C500))
             {
-                NSURL *url = (NSURL *)CFURLCreateWithFileSystemPath(kCFAllocatorDefault, (CFStringRef)[paths objectAtIndex:i], kCFURLPOSIXPathStyle, false);
-                if(url)
-                {
-                    NSString *path = (NSString *)CFURLCopyFileSystemPath((CFURLRef)url, kCFURLHFSPathStyle);
-                    C_TEXT t;
-                    t.setUTF16String(path);
-                    CUTF16String u16;
-                    t.copyUTF16String(&u16);
-                    
-                    if(1)
-                    {
-                        std::lock_guard<std::mutex> lock(globalMutex);
-                        
-                        FilePromise::PATHS.push_back(u16);
-                    }
-                    
-                    [path release];
-                    [url release];
-                    
-                    listenerLoopExecute();
-                }
+                queuePathOnce((NSString *)[paths objectAtIndex:i], YES);
             }
         }
     }
@@ -880,13 +964,29 @@ IMP __swiz_imp_concludeDragOperation = (IMP)__swiz_concludeDragOperation;
 
 #pragma mark -
 
-void swizzle_on()
+/* ACCEPT FILE PROMISES runs in a 4D process thread, so install and remove the
+   method swizzle on the main thread where AppKit uses the class. */
+static void swizzle_install(void *params)
 {
-//#if CGFLOAT_IS_DOUBLE
     if(!swizzle_XMacNSView_saisierec)
     {
         swizzle_XMacNSView_saisierec = [[Swizzle_XMacNSView_saisierec_Class alloc]init];
     }
+}
+
+static void swizzle_uninstall(void *params)
+{
+    if(swizzle_XMacNSView_saisierec)
+    {
+        [swizzle_XMacNSView_saisierec release];
+        swizzle_XMacNSView_saisierec = nil;
+    }
+}
+
+void swizzle_on()
+{
+//#if CGFLOAT_IS_DOUBLE
+    PA_RunInMainProcess((PA_RunInMainProcessProcPtr)swizzle_install, NULL);
     PA_RunInMainProcess((PA_RunInMainProcessProcPtr)listener_start, NULL);
     listenerLoopStart();
 //#endif
@@ -895,11 +995,7 @@ void swizzle_on()
 void swizzle_off()
 {
 //#if CGFLOAT_IS_DOUBLE
-    if(swizzle_XMacNSView_saisierec)
-    {
-        [swizzle_XMacNSView_saisierec release];
-        swizzle_XMacNSView_saisierec = nil;
-    }
+    PA_RunInMainProcess((PA_RunInMainProcessProcPtr)swizzle_uninstall, NULL);
     listenerLoopFinish();
 //#endif
 }
