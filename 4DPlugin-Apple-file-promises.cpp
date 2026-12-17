@@ -966,7 +966,7 @@ IMP __swiz_imp_concludeDragOperation = (IMP)__swiz_concludeDragOperation;
 
 /* ACCEPT FILE PROMISES runs in a 4D process thread, so install and remove the
    method swizzle on the main thread where AppKit uses the class. */
-static void swizzle_install(void *params)
+void swizzle_install(void *params)
 {
     if(!swizzle_XMacNSView_saisierec)
     {
@@ -974,7 +974,7 @@ static void swizzle_install(void *params)
     }
 }
 
-static void swizzle_uninstall(void *params)
+void swizzle_uninstall(void *params)
 {
     if(swizzle_XMacNSView_saisierec)
     {
