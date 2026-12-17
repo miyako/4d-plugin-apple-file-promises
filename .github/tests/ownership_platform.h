@@ -21,6 +21,7 @@
 @end
 @interface OwnershipFileManager : NSObject
 + (OwnershipFileManager *)defaultManager;
+- (BOOL)fileExistsAtPath:(NSString *)path;
 - (NSArray *)URLsForDirectory:(NSSearchPathDirectory)d inDomains:(NSSearchPathDomainMask)m;
 - (NSURL *)URLForDirectory:(NSSearchPathDirectory)d inDomain:(NSSearchPathDomainMask)m
          appropriateForURL:(NSURL *)u create:(BOOL)c error:(NSError **)e;

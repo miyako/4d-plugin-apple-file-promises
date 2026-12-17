@@ -46,6 +46,11 @@ void ACCEPT_FILE_PROMISES(PA_PluginParameters params);
 void listener_start(void);
 void listener_end(void);
 
+void swizzle_install(void *params);
+void swizzle_uninstall(void *params);
+
+#define AFP_SWIZZLE_IN_MAIN_PROCESS 1
+
 void listenerLoop(void);
 void listenerLoopStart(void);
 void listenerLoopFinish(void);

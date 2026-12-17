@@ -25,11 +25,13 @@ namespace FilePromise {
 static std::map<PA_Unichar *, size_t> strings;
 static std::map<PA_Picture, int> pictures;
 static std::map<PA_Handle, size_t> handles;
+static std::set<std::string> existingFiles;
 static bool nullEmpty, failHandle, stopDuringLoop;
 static std::string branch, result;
 static CUTF16String methodName, contextText;
 static std::vector<CUTF16String> expectedPaths, receivedPaths;
-static int methodCalls, commandCalls, dyingCalls, sleeps, killed, newProcesses, mainCalls;
+static int methodCalls, commandCalls, dyingCalls, sleeps, killed, newProcesses;
+static int listenerStarts, listenerEnds, swizzleInstalls, swizzleUninstalls;
 static int attempts, yields, platformCalls, logs, swizzles;
 static void *loopProc;
 
@@ -185,9 +187,19 @@ static void host(short selector, EngineBlock *eb)
         break;
     }
     case EX_RUN_IN_MAIN_PROCESS:
-        ++mainCalls;
         check(eb->fPtr1 == reinterpret_cast<void *>(listener_start) ||
-              eb->fPtr1 == reinterpret_cast<void *>(listener_end), "unexpected main-process function");
+              eb->fPtr1 == reinterpret_cast<void *>(listener_end)
+#if AFP_SWIZZLE_IN_MAIN_PROCESS
+              || eb->fPtr1 == reinterpret_cast<void *>(swizzle_install) ||
+              eb->fPtr1 == reinterpret_cast<void *>(swizzle_uninstall)
+#endif
+              , "unexpected main-process function");
+        if (eb->fPtr1 == reinterpret_cast<void *>(listener_start)) ++listenerStarts;
+        else if (eb->fPtr1 == reinterpret_cast<void *>(listener_end)) ++listenerEnds;
+#if AFP_SWIZZLE_IN_MAIN_PROCESS
+        else if (eb->fPtr1 == reinterpret_cast<void *>(swizzle_install)) ++swizzleInstalls;
+        else if (eb->fPtr1 == reinterpret_cast<void *>(swizzle_uninstall)) ++swizzleUninstalls;
+#endif
         reinterpret_cast<PA_RunInMainProcessProcPtr>(eb->fPtr1)(eb->fPtr2);
         break;
     case EX_NEW_PROCESS:
@@ -251,7 +263,8 @@ static void host(short selector, EngineBlock *eb)
 - (pid_t)processIdentifier { return 0; }
 @end
 @implementation OwnershipFileManager
-+ (OwnershipFileManager *)defaultManager { check(false, "file manager reached"); return nil; }
++ (OwnershipFileManager *)defaultManager { return [[[self alloc] init] autorelease]; }
+- (BOOL)fileExistsAtPath:(NSString *)path { return existingFiles.count([path UTF8String]) ? YES : NO; }
 - (NSArray *)URLsForDirectory:(NSSearchPathDirectory)d inDomains:(NSSearchPathDomainMask)m { return nil; }
 - (NSURL *)URLForDirectory:(NSSearchPathDirectory)d inDomain:(NSSearchPathDomainMask)m
          appropriateForURL:(NSURL *)u create:(BOOL)c error:(NSError **)e { return nil; }
@@ -332,7 +345,12 @@ static void accept(PA_long32 on)
 static void deliver(const std::vector<std::string> &posix, const std::vector<FSEventStreamEventFlags> &flags)
 {
     NSMutableArray *paths = [NSMutableArray array];
-    for (auto &p : posix) [paths addObject:[NSString stringWithUTF8String:p.c_str()]];
+    for (size_t i = 0; i < posix.size(); ++i) {
+        [paths addObject:[NSString stringWithUTF8String:posix[i].c_str()]];
+        if ((flags[i] & kFSEventStreamEventFlagItemIsFile) &&
+            !(flags[i] & kFSEventStreamEventFlagItemIsDir))
+            existingFiles.insert(posix[i]);
+    }
     std::vector<FSEventStreamEventId> ids(posix.size(), 0);
     gotEvent(nullptr, nullptr, posix.size(), (void *)paths, flags.data(), ids.data());
 }
@@ -342,7 +360,13 @@ static void listenerCase(const std::string &text, const std::string &mode)
     PluginMain(kInitPlugin, &init);
     check(platformCalls == 6 && logs == 2, "startup permission probes are synthetic");
     accept(1);
-    check(newProcesses == 1 && loopProc && mainCalls == 1, "listener registration");
+    check(newProcesses == 1 && loopProc && listenerStarts == 1 &&
+#if AFP_SWIZZLE_IN_MAIN_PROCESS
+          swizzleInstalls == 1,
+#else
+          swizzleInstalls == 0,
+#endif
+          "listener registration");
     check(swizzles == 0, "no drag swizzle without a 4D view");
 
     std::string base = "/tmp/afp-" + text;
@@ -360,7 +384,13 @@ static void listenerCase(const std::string &text, const std::string &mode)
 
     stopDuringLoop = mode == "stop";
     reinterpret_cast<void (*)()>(loopProc)();
-    check(killed == 1 && mainCalls == 2 && FilePromise::METHOD_PROCESS_ID == 0, "listener termination");
+    check(killed == 1 && listenerEnds == 1 &&
+#if AFP_SWIZZLE_IN_MAIN_PROCESS
+          swizzleUninstalls == (stopDuringLoop ? 1 : 0) &&
+#else
+          swizzleUninstalls == 0 &&
+#endif
+          FilePromise::METHOD_PROCESS_ID == 0, "listener termination");
     check(FilePromise::PATHS.empty(), "pending paths cleared");
     size_t wanted = stopDuringLoop ? 1 : 2;
     size_t delivered = result == "handle" ? 0 : wanted;
