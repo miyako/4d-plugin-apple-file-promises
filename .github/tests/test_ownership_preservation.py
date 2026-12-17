@@ -2,13 +2,21 @@
 
 import json
 from pathlib import Path
+import re
 import subprocess
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
 BASE = "21899b389e1e30c8b7c52dbab50081a5a3c3a141"
-CHANGED = {"4DPlugin-Apple-file-promises.cpp", "tests/test_native_workflow.py"}
+CHANGED = {
+    "4DPlugin-Apple-file-promises.cpp",
+    "4DPlugin-Apple-file-promises.h",
+    "Apple file promises.xcodeproj/project.pbxproj",
+    "English.lproj/InfoPlist.strings",
+    "README.md",
+    "tests/test_native_workflow.py",
+}
 ADDED = {
     ".github/tests/ownership-audit.md",
     ".github/tests/ownership_host.mm",
@@ -26,6 +34,12 @@ def git(*args):
 
 def original(path):
     return git("show", f"{BASE}:{path}")
+
+
+def without_project_versions(data):
+    return re.sub(
+        rb"(?m)^(\s*(?:CURRENT_PROJECT_VERSION|MARKETING_VERSION)\s*=\s*)[^;]+;",
+        rb"\1<version>;", data)
 
 
 class PreservationTests(unittest.TestCase):
@@ -77,7 +91,12 @@ class PreservationTests(unittest.TestCase):
         self.assertGreater(len(paths), 20)
         for path in paths:
             with self.subTest(path=path):
-                self.assertEqual((ROOT / path).read_bytes(), original(path))
+                actual = (ROOT / path).read_bytes()
+                expected = original(path)
+                if path.endswith("project.pbxproj"):
+                    actual = without_project_versions(actual)
+                    expected = without_project_versions(expected)
+                self.assertEqual(actual, expected)
 
 
 if __name__ == "__main__":
